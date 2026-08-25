@@ -2,8 +2,10 @@ const express = require('express');
 const bcrypt = require('bcrypt');
 const crypto = require('crypto');
 const Stripe = require('stripe');
-const { pool } = require('../db');
+const { pool, queryComoClinica } = require('../db');
+const { exigirLogin } = require('../middleware/auth');
 const { enviarEmailBoasVindas, enviarEmailRenovacao, enviarEmailFalhaPagamento } = require('../email');
+const { planoPeloPriceId, limitesDoPlano } = require('../planos');
 
 const stripe = Stripe(process.env.STRIPE_SECRET_KEY);
 const router = express.Router();
@@ -14,15 +16,15 @@ function gerarSenhaProvisoria() {
 }
 
 // Cria a clínica + usuário admin a partir de um pagamento aprovado.
-async function provisionarClinica({ email, nome, stripeCustomerId, stripeSubscriptionId, acessoExpiraEm }) {
+async function provisionarClinica({ email, nome, stripeCustomerId, stripeSubscriptionId, acessoExpiraEm, plano }) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
     const clinicaRes = await client.query(
-      `INSERT INTO clinicas (nome, stripe_customer_id, stripe_subscription_id, assinatura_status, acesso_expira_em)
-       VALUES ($1,$2,$3,'ativa',$4) RETURNING id`,
-      [nome || 'Minha Clínica', stripeCustomerId, stripeSubscriptionId, acessoExpiraEm]
+      `INSERT INTO clinicas (nome, stripe_customer_id, stripe_subscription_id, assinatura_status, acesso_expira_em, plano)
+       VALUES ($1,$2,$3,'ativa',$4,$5) RETURNING id`,
+      [nome || 'Minha Clínica', stripeCustomerId, stripeSubscriptionId, acessoExpiraEm, plano]
     );
     const clinicaId = clinicaRes.rows[0].id;
 
@@ -62,6 +64,7 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
         const nome = session.customer_details?.name || '';
         const subscription = await stripe.subscriptions.retrieve(session.subscription);
         const acessoExpiraEm = new Date(subscription.current_period_end * 1000);
+        const plano = planoPeloPriceId(subscription.items.data[0]?.price?.id);
 
         const jaExiste = await pool.query('SELECT id FROM clinicas WHERE stripe_customer_id=$1', [session.customer]);
         if (jaExiste.rows[0]) break; // evita duplicar se o Stripe reenviar o mesmo evento
@@ -76,7 +79,8 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
           email, nome,
           stripeCustomerId: session.customer,
           stripeSubscriptionId: session.subscription,
-          acessoExpiraEm
+          acessoExpiraEm,
+          plano
         });
 
         await enviarEmailBoasVindas({
@@ -135,12 +139,74 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
         );
         break;
       }
+
+      // Cliente trocou de plano sozinho pelo Portal do Cliente (upgrade ou downgrade).
+      case 'customer.subscription.updated': {
+        const subscription = event.data.object;
+        const plano = planoPeloPriceId(subscription.items.data[0]?.price?.id);
+        await pool.query(
+          `UPDATE clinicas SET plano=$1 WHERE stripe_customer_id=$2`,
+          [plano, subscription.customer]
+        );
+        break;
+      }
     }
 
     res.json({ recebido: true });
   } catch (err) {
     console.error('Erro ao processar webhook do Stripe:', err);
     res.status(500).json({ erro: 'Erro ao processar evento.' });
+  }
+});
+
+// ── Rotas autenticadas (usadas pelo próprio app, não pelo Stripe) ──────────
+
+// Gera um link temporário pro cliente gerenciar a própria assinatura
+// (trocar de plano, atualizar cartão, cancelar) — tudo pelo próprio Stripe.
+router.get('/portal', exigirLogin, async (req, res) => {
+  if (req.role !== 'admin') return res.status(403).json({ erro: 'Apenas o administrador pode gerenciar a assinatura.' });
+  try {
+    const clinica = await pool.query('SELECT stripe_customer_id FROM clinicas WHERE id=$1', [req.clinicaId]);
+    const stripeCustomerId = clinica.rows[0]?.stripe_customer_id;
+    if (!stripeCustomerId) return res.status(400).json({ erro: 'Esta clínica não tem uma assinatura vinculada ao Stripe.' });
+
+    const session = await stripe.billingPortal.sessions.create({
+      customer: stripeCustomerId,
+      return_url: process.env.URL_SISTEMA || 'https://seusistema.netlify.app'
+    });
+    res.json({ url: session.url });
+  } catch (err) {
+    console.error('Erro ao criar sessão do portal:', err);
+    res.status(500).json({ erro: 'Não foi possível abrir o portal de assinatura.' });
+  }
+});
+
+// Retorna o plano atual da clínica, os limites dele, e quantos usuários já existem.
+router.get('/status', exigirLogin, async (req, res) => {
+  try {
+    const clinica = await pool.query('SELECT plano, assinatura_status, acesso_expira_em FROM clinicas WHERE id=$1', [req.clinicaId]);
+    const plano = clinica.rows[0]?.plano || 'padrao';
+    const limites = limitesDoPlano(plano);
+
+    const contagem = await queryComoClinica(
+      req.clinicaId,
+      "SELECT role, COUNT(*)::int as total FROM usuarios WHERE clinica_id=$1 GROUP BY role",
+      [req.clinicaId]
+    );
+    const profissionaisUsados = contagem.rows.filter(r => r.role === 'admin' || r.role === 'user').reduce((s, r) => s + r.total, 0);
+    const recepcaoUsados = contagem.rows.filter(r => r.role === 'recepcao').reduce((s, r) => s + r.total, 0);
+
+    res.json({
+      plano,
+      nomePlano: limites.nome,
+      assinaturaStatus: clinica.rows[0]?.assinatura_status,
+      acessoExpiraEm: clinica.rows[0]?.acesso_expira_em,
+      profissionais: { usados: profissionaisUsados, limite: limites.profissionais },
+      recepcao: { usados: recepcaoUsados, limite: limites.recepcao }
+    });
+  } catch (err) {
+    console.error('Erro ao buscar status do plano:', err);
+    res.status(500).json({ erro: 'Erro ao buscar informações do plano.' });
   }
 });
 

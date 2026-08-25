@@ -1,7 +1,8 @@
 const express = require('express');
 const bcrypt = require('bcrypt');
-const { queryComoClinica } = require('../db');
+const { queryComoClinica, pool } = require('../db');
 const { exigirLogin } = require('../middleware/auth');
+const { limitesDoPlano } = require('../planos');
 
 const router = express.Router();
 router.use(exigirLogin);
@@ -9,6 +10,31 @@ router.use(exigirLogin);
 function exigirAdmin(req, res, next) {
   if (req.role !== 'admin') return res.status(403).json({ erro: 'Apenas administradores.' });
   next();
+}
+
+// Confere se a clínica ainda tem espaço no plano pra mais um usuário desse tipo.
+// roleAlvo: o papel que o usuário terá DEPOIS da operação (criação ou troca de role).
+// ignorarId: ao trocar a role de alguém que já existe, não conta ele mesmo duas vezes.
+async function verificarLimitePlano(clinicaId, roleAlvo, ignorarId = null) {
+  const clinica = await pool.query('SELECT plano FROM clinicas WHERE id=$1', [clinicaId]);
+  const limites = limitesDoPlano(clinica.rows[0]?.plano || 'padrao');
+
+  const ehRecepcao = roleAlvo === 'recepcao';
+  const contagem = await queryComoClinica(
+    clinicaId,
+    `SELECT COUNT(*)::int as total FROM usuarios
+      WHERE clinica_id=$1 AND ${ehRecepcao ? "role='recepcao'" : "role != 'recepcao'"}
+        AND ($2::uuid IS NULL OR id != $2)`,
+    [clinicaId, ignorarId]
+  );
+  const usados = contagem.rows[0]?.total || 0;
+  const limite = ehRecepcao ? limites.recepcao : limites.profissionais;
+
+  if (usados >= limite) {
+    const tipo = ehRecepcao ? 'usuários de recepção' : 'profissionais';
+    return `Seu plano (${limites.nome}) permite no máximo ${limite} ${tipo}. Faça upgrade do plano para adicionar mais.`;
+  }
+  return null;
 }
 
 // Lista enxuta de profissionais da clínica — qualquer usuário logado pode ver
@@ -44,12 +70,16 @@ router.get('/', exigirAdmin, async (req, res) => {
 router.post('/', exigirAdmin, async (req, res) => {
   const { nome, email, senha, role } = req.body;
   try {
+    const roleFinal = role || 'user';
+    const erroLimite = await verificarLimitePlano(req.clinicaId, roleFinal);
+    if (erroLimite) return res.status(403).json({ erro: erroLimite });
+
     const hash = await bcrypt.hash(senha, 12);
     const result = await queryComoClinica(
       req.clinicaId,
       `INSERT INTO usuarios (clinica_id, nome, usuario, senha_hash, role)
        VALUES ($1,$2,$3,$4,$5) RETURNING id, nome, usuario, role`,
-      [req.clinicaId, nome, String(email).toLowerCase(), hash, role || 'user']
+      [req.clinicaId, nome, String(email).toLowerCase(), hash, roleFinal]
     );
     res.status(201).json(result.rows[0]);
   } catch (err) {
@@ -77,6 +107,9 @@ router.put('/:id/senha', exigirAdmin, async (req, res) => {
 
 router.put('/:id/role', exigirAdmin, async (req, res) => {
   try {
+    const erroLimite = await verificarLimitePlano(req.clinicaId, req.body.role, req.params.id);
+    if (erroLimite) return res.status(403).json({ erro: erroLimite });
+
     const result = await queryComoClinica(
       req.clinicaId,
       'UPDATE usuarios SET role=$1 WHERE id=$2 AND clinica_id=$3 RETURNING id, nome, usuario, role',
